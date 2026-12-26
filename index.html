@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="de"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Purzel-Arena</title>
+<meta name="claude:search" content="Purzel-Arena ist ein 3D-Hindernisspiel im Browser gegen Bots. Drei Runden mit Rennen und Ausweichen, Steuerung per Joystick oder Tastatur, Punkte als Belohnung.">
+<style>
+:root{box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);color-scheme:light dark;--card:#fff;--ink:#21164a;--go:#ff4f7b}
+@media(prefers-color-scheme:dark){:root{--card:#231b45;--ink:#f3efff}}
+html,body{height:100%;margin:0;overflow:hidden;background:#7fd4f5;font-family:system-ui,sans-serif;touch-action:none;user-select:none;-webkit-user-select:none}
+canvas{display:block;position:fixed;inset:0}
+#hud{position:fixed;left:12px;right:12px;top:calc(10px + env(safe-area-inset-top,0px));color:#21164a;font-weight:800;text-align:center;text-shadow:0 1px 0 #fff}
+#stick,#jump{position:fixed;bottom:calc(24px + env(safe-area-inset-bottom,0px));border-radius:50%;background:#fff7;border:3px solid #fff}
+#stick{left:20px;width:130px;height:130px}
+#knob{position:absolute;left:37px;top:37px;width:56px;height:56px;border-radius:50%;background:var(--go)}
+#jump{right:20px;width:90px;height:90px;font:800 16px system-ui;color:#21164a}
+#panel{position:fixed;inset:0;margin:auto;width:min(320px,85%);height:max-content;background:var(--card);color:var(--ink);border-radius:24px;padding:22px;text-align:center;box-shadow:0 10px 0 #0003}
+#panel h1{margin:0 0 8px;font-size:28px}
+#go{font:800 18px system-ui;background:var(--go);color:#fff;border:0;border-radius:14px;padding:12px 26px}
+#net button,#code{font:700 16px system-ui;padding:8px;border-radius:10px;user-select:text;-webkit-user-select:text}
+</style></head><body>
+<div id="hud"></div>
+<div id="stick"><div id="knob"></div></div>
+<button id="jump">Sprung</button>
+<div id="panel"><h1>Purzel-Arena</h1><p id="msg">12 Purzel, 3 Runden, 1 Sieger. Du bist der pinke mit dem Pfeil.</p><button id="go">Spiel starten</button>
+<div id="net"><p><button id="host">Raum eröffnen</button></p><input id="code" placeholder="Code" maxlength="4" size="6" autocapitalize="characters"> <button id="join">Beitreten</button><p id="info"></p></div></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+let points=0;try{points=+localStorage.getItem('purzelPunkte')||0}catch(e){}
+function addPoints(n){points+=n;try{localStorage.setItem('purzelPunkte',points)}catch(e){}}
+
+const R=new THREE.WebGLRenderer({antialias:true});R.setPixelRatio(Math.min(devicePixelRatio,2));document.body.prepend(R.domElement);
+const cam=new THREE.PerspectiveCamera(60,1,.1,300);
+function size(){R.setSize(innerWidth,innerHeight);cam.aspect=innerWidth/innerHeight;cam.fov=cam.aspect<1?75:55;cam.updateProjectionMatrix()}
+addEventListener('resize',size);size();
+let scene,players=[],obs=[],level,round=0,order=[],state='menu',t=0,finished=[],spawnT=0,floorMesh;
+const QUAL=[8,4,1];
+const COLORS=[0xff4f7b,0xffd23f,0x2ec4a0,0x3b82f6,0xff8a1f,0x8b5cf6,0xe11d48,0x84cc16,0x06b6d4,0xf472b6,0x92400e,0x64748b];
+let myId=0,conn=null,isGuest=false,remote={x:0,y:0,j:false},seq=0,sent=0,hudText='',key='';
+const send=m=>{if(conn&&conn.open)conn.send(m)};
+const NAMES={balken:'Balkenwirbel',schieber:'Schieberschlucht',kugeln:'Kugelhagel'};
+const mat=c=>new THREE.MeshLambertMaterial({color:c});
+function mesh(geo,c,x=0,y=0,z=0,parent=scene){const m=new THREE.Mesh(geo,mat(c));m.position.set(x,y,z);parent.add(m);return m}
+const box=(w,h,d,c,x,y,z,p)=>mesh(new THREE.BoxGeometry(w,h,d),c,x,y,z,p);
+const ball=(r,c,x,y,z,p)=>mesh(new THREE.SphereGeometry(r,16,12),c,x,y,z,p);
+
+function purzel(color,me){
+ const g=new THREE.Group();
+ mesh(new THREE.CylinderGeometry(.38,.45,.6,16),color,0,.55,0,g);
+ ball(.38,color,0,.85,0,g);
+ ball(.24,0xfff1dc,0,.95,-.22,g);
+ ball(.05,0x21164a,-.09,1,-.44,g);ball(.05,0x21164a,.09,1,-.44,g);
+ g.feet=[box(.22,.25,.32,0x21164a,-.2,.13,0,g),box(.22,.25,.32,0x21164a,.2,.13,0,g)];
+ if(me){const a=mesh(new THREE.ConeGeometry(.22,.45,8),0xffffff,0,1.85,0,g);a.rotation.x=Math.PI}
+ scene.add(g);return g;
+}
+
+/* Strecke: d = Fortschritt = -z */
+const TRACKS={
+ balken:{floors:[[0,22],[24.2,46],[48.2,72]],end:66},
+ schieber:{floors:[[0,12],[14.2,26],[28.4,40],[42.4,54],[56.4,74]],end:68}
+};
+function build(){
+ scene=new THREE.Scene();scene.background=new THREE.Color(0x7fd4f5);scene.fog=new THREE.Fog(0x7fd4f5,35,90);
+ scene.add(new THREE.HemisphereLight(0xffffff,0x6a5acd,.85));
+ const sun=new THREE.DirectionalLight(0xffffff,.45);sun.position.set(5,10,6);scene.add(sun);
+ obs=[];finished=[];t=0;spawnT=1.5;
+ if(level==='kugeln'){floorMesh=box(16,1,16,0x9b7bff,0,-.5,0);box(3,1.02,3,0xffd23f,0,-.5,0);return}
+ const tr=TRACKS[level];
+ tr.floors.forEach(([a,b],i)=>{box(10,1,b-a,i%2?0x9b7bff:0xb79cff,0,-.5,-(a+b)/2);
+  for(const x of[-5,5])box(.25,.3,b-a,0xffffff,x,.1,-(a+b)/2)});
+ for(let i=-5;i<5;i++)box(1,.05,1,(i&1)?0x21164a:0xffffff,i+.5,.02,-tr.end);
+ if(level==='balken')[8,16,31,39,55,62].forEach((d,i)=>{
+  const g=new THREE.Group();g.position.set(i%2?1.5:-1.5,0,-d);scene.add(g);
+  box(6,.45,.45,0xff8a1f,0,.55,0,g);mesh(new THREE.CylinderGeometry(.4,.4,1.2,12),0xffd23f,0,.6,0,g);
+  obs.push({type:'bar',g,w:(i%2?-1:1)*(1.3+i*.12)})});
+ else [6,19,23,33,37,47,51,61,65].forEach((d,i)=>{
+  const m=box(3,1.6,1,i%2?0xff8a1f:0x2ec4a0,0,.8,-d);
+  obs.push({type:'push',g:m,w:1.1+(i%3)*.35,ph:i*1.9})});
+}
+
+function startRound(){
+ level=order[round];build();
+ const ids=players.length?players.filter(p=>p.q).map(p=>p.id):COLORS.map((c,i)=>i);
+ players=ids.map((id,i)=>{
+  const me=id===myId,human=id===0||(id===1&&!!conn),x=(i%4-1.5)*(level==='kugeln'?3:2),z=level==='kugeln'?(Math.floor(i/4)-1)*3:-(1+Math.floor(i/4)*1.5);
+  return{id,me,human,g:purzel(COLORS[id],me),x,y:0,z,vy:0,kx:0,kz:0,safe:1,out:false,done:false,q:false,
+   skill:.45+Math.random()*.5,lane:(Math.random()-.5)*7,think:0,ax:0,az:0};
+ });
+ seq++;state='count';t=-3;$('panel').hidden=true;
+}
+
+const floorAt=(x,z)=>level==='kugeln'?Math.abs(x)<floorMesh.scale.x*8&&Math.abs(z)<floorMesh.scale.z*8
+ :Math.abs(x)<5.2&&TRACKS[level].floors.some(([a,b])=>-z>=a-.2&&-z<=b+.2);
+
+/* Eingabe */
+const keys={};let joy={x:0,y:0},wantJump=false,joyId=null;
+addEventListener('keydown',e=>{keys[e.code]=true;if(e.code==='Space'){e.preventDefault();wantJump=true}});
+addEventListener('keyup',e=>keys[e.code]=false);
+const st=$('stick');
+function move(e){const r=st.getBoundingClientRect();let x=(e.clientX-r.left-65)/45,y=(e.clientY-r.top-65)/45;const l=Math.hypot(x,y);if(l>1){x/=l;y/=l}joy={x,y};$('knob').style.transform=`translate(${x*40}px,${y*40}px)`}
+st.onpointerdown=e=>{joyId=e.pointerId;st.setPointerCapture(joyId);move(e)};
+st.onpointermove=e=>{if(e.pointerId===joyId)move(e)};
+st.onpointerup=st.onpointercancel=()=>{joyId=null;joy={x:0,y:0};$('knob').style.transform=''};
+$('jump').onpointerdown=()=>wantJump=true;
+
+function botThink(p,dt){
+ p.think-=dt;
+ if(level==='kugeln'){
+  let ax=-p.x*.15,az=-p.z*.15,jump=false;
+  for(const o of obs){const dx=p.x-o.g.position.x,dz=p.z-o.g.position.z,d=Math.hypot(dx,dz);
+   if(d<4.5&&dx*o.vx+dz*o.vz>0){const s=(dx*o.vz-dz*o.vx)>0?1:-1;ax+=s*o.vz/6*p.skill*2;az-=s*o.vx/6*p.skill*2;
+    if(d<2.2&&Math.random()<p.skill*dt*5)jump=true}}
+  if(p.think<0){p.think=.5+Math.random();p.wx=(Math.random()-.5)*1.4;p.wz=(Math.random()-.5)*1.4}
+  return[ax+(p.wx||0),az+(p.wz||0),jump];
+ }
+ if(p.think<0){p.think=.8+Math.random()*1.5;p.lane=(Math.random()-.5)*7}
+ let jump=!floorAt(p.x,p.z-.9)&&p.think%1<p.skill+.3,speed=.8+p.skill*.18,ax=(p.lane-p.x)*.4;
+ for(const o of obs){const ahead=p.z-o.g.position.z,dx=p.x-o.g.position.x;
+  if(o.type==='bar'&&ahead>-1&&ahead<3&&Math.abs(dx)<3.3&&Math.random()<p.skill*dt*4)jump=true;
+  if(o.type==='push'&&ahead>0&&ahead<2.5&&Math.abs(dx)<2.3){ax=(dx>0?1:-1)*p.skill;if(Math.abs(o.g.position.x-p.x)<1.6)speed*=1-p.skill*.8}}
+ return[ax,-speed,jump];
+}
+
+function eliminate(p){p.out=true;p.g.visible=false;
+ if(level==='kugeln'){const alive=players.filter(q=>!q.out);
+  if(!players.some(q=>q.human&&!q.out)||alive.length<=QUAL[round]){alive.forEach(q=>q.q=true);endRound()}}}
+
+function input(){return[joy.x+((keys.KeyD||keys.ArrowRight)?1:0)-((keys.KeyA||keys.ArrowLeft)?1:0),
+ joy.y+((keys.KeyS||keys.ArrowDown)?1:0)-((keys.KeyW||keys.ArrowUp)?1:0)]}
+function step(p,dt){
+ let ax=0,az=0,jump=false;
+ if(p.me){[ax,az]=input();jump=wantJump;wantJump=false}
+ else if(p.human&&conn){ax=remote.x;az=remote.y;jump=remote.j;remote.j=false}
+ else[ax,az,jump]=botThink(p,dt);
+ const l=Math.hypot(ax,az);if(l>1){ax/=l;az/=l}
+ const ground=p.y<=0&&p.y>-.3&&floorAt(p.x,p.z);
+ if(ground&&jump)p.vy=8;
+ p.vy-=22*dt;p.y+=p.vy*dt;
+ if(p.y<0&&p.y>-.5&&floorAt(p.x,p.z)){p.y=0;p.vy=0}
+ p.x+=(ax*7+p.kx)*dt;p.z+=(az*7+p.kz)*dt;
+ const decay=Math.pow(.02,dt);p.kx*=decay;p.kz*=decay;
+ if(level!=='kugeln'){
+  const tr=TRACKS[level];p.z=Math.min(p.z,0);
+  if(p.y>=0)for(const[a]of tr.floors)if(-p.z>a+1)p.safe=Math.max(p.safe,a+1);
+  if(p.y<-7){p.z=-p.safe;p.x=(Math.random()-.5)*4;p.y=2;p.vy=0;p.kx=p.kz=0}
+  if(-p.z>=tr.end&&p.y>=0){p.done=true;p.q=true;finished.push(p);p.g.visible=p.human;
+   if(finished.length>=QUAL[round])endRound()}
+ }else if(p.y<-6)eliminate(p);
+ if(ax||az)p.g.rotation.y=Math.atan2(-ax,-az);
+ p.g.feet.forEach((f,i)=>f.position.z=l>.1&&ground?Math.sin(t*16+i*Math.PI)*.18:0);
+}
+
+function obstacles(dt){
+ if(level==='kugeln'){
+  spawnT-=dt;const half=Math.max(3,8-Math.max(0,t-30)*.15);floorMesh.scale.set(half/8,1,half/8);
+  if(spawnT<0){spawnT=Math.max(.22,1.3-t*.03);
+   const side=Math.random()*4|0,off=(Math.random()-.5)*half*2,s=(side%2?-1:1)*(6+t*.12);
+   const hor=side<2,m=ball(.75,0xff8a1f,hor?-Math.sign(s)*14:off,.75,hor?off:-Math.sign(s)*14);
+   obs.push({g:m,vx:hor?s:0,vz:hor?0:s,life:5})}
+  for(const o of obs){o.g.position.x+=o.vx*dt;o.g.position.z+=o.vz*dt;o.life-=dt;if(o.life<0)scene.remove(o.g)}
+  obs=obs.filter(o=>o.life>0);
+ }else for(const o of obs){
+  if(o.type==='bar')o.g.rotation.y+=o.w*dt;else o.g.position.x=Math.sin(t*o.w+o.ph)*3.5;
+ }
+ for(const p of players){if(p.out||p.done)continue;
+  for(const o of obs){const q=o.g.position,dx=p.x-q.x,dz=p.z-q.z;
+   if(level==='kugeln'){const d=Math.hypot(dx,dz);if(d<1.15&&p.y<1.15&&p.y>-.5){p.kx=o.vx*1.5;p.kz=o.vz*1.5;p.vy=4}}
+   else if(o.type==='bar'){const c=Math.cos(o.g.rotation.y),s=-Math.sin(o.g.rotation.y),u=Math.max(-3,Math.min(3,dx*c+dz*s)),ex=dx-u*c,ez=dz-u*s,d=Math.hypot(ex,ez);
+    if(d<.6&&p.y<.75){p.kx=ex/(d||1)*11;p.kz=ez/(d||1)*11;p.vy=3}}
+   else if(Math.abs(dx)<1.9&&Math.abs(dz)<.9&&p.y<1.6){const dir=Math.cos(t*o.w+o.ph)>0?1:-1;p.kx=dir*9;p.kz=dz>0?6:-6}
+  }
+  for(const q of players){if(q===p||q.out||q.done)continue;const dx=p.x-q.x,dz=p.z-q.z,d=Math.hypot(dx,dz);
+   if(d>0&&d<.8&&Math.abs(p.y-q.y)<1){p.x+=dx/d*(.8-d)*.5;p.z+=dz/d*(.8-d)*.5}}
+ }
+}
+
+function endRound(){
+ if(state!=='play')return;state='over';
+ const ids=players.filter(p=>p.q).map(p=>p.id),again=round===2||!players.some(p=>p.q&&p.human);
+ snapshot();send({end:{ids,round,again}});showEnd(ids,round,again);
+}
+function showEnd(ids,rd,again){
+ state='over';const q=ids.includes(myId),last=rd===2;
+ const gain=q?(last?500:100*(rd+1)):20;addPoints(gain);
+ $('msg').textContent=(!q?'Ausgeschieden in Runde '+(rd+1)+'.':last?'Du hast die Purzel-Arena gewonnen!':'Weiter in die nächste Runde!')+` +${gain} Punkte, gesamt ${points}.`+(isGuest?' Der Gastgeber startet weiter.':'');
+ $('go').textContent=again?'Neues Spiel':'Nächste Runde';$('go').hidden=isGuest;
+ $('go').onclick=()=>{if(again)newGame();else{round++;startRound()}};
+ $('net').hidden=true;$('panel').hidden=false;
+}
+function newGame(){round=0;players=[];order=Object.keys(NAMES).sort(()=>Math.random()-.5);startRound()}
+$('go').onclick=newGame;
+
+/* Netz: Gastgeber rechnet, Gast schickt Eingaben */
+const n2=v=>Math.round(v*100)/100;
+function snapshot(){send({s:{seq,level,round,state,hud:hudText,f:floorMesh?n2(floorMesh.scale.x):1,
+ p:players.map(p=>[p.id,n2(p.x),n2(p.y),n2(p.z),n2(p.g.rotation.y),p.g.visible?1:0]),
+ o:obs.map(o=>[n2(o.g.position.x),n2(o.g.position.z),n2(o.g.rotation.y)])}})}
+function apply(s){
+ if(key!==s.seq){key=s.seq;level=s.level;floorMesh=null;build();
+  players=s.p.map(a=>({id:a[0],me:a[0]===myId,g:purzel(COLORS[a[0]],a[0]===myId)}));$('panel').hidden=true}
+ round=s.round;hudText=s.hud;if(state!=='over'||s.state!=='over')state=s.state;
+ if(level==='kugeln'){floorMesh.scale.set(s.f,1,s.f);
+  while(obs.length<s.o.length)obs.push({g:ball(.75,0xff8a1f,0,.75,0)});
+  while(obs.length>s.o.length)scene.remove(obs.pop().g)}
+ s.o.forEach((a,i)=>{const g=obs[i].g;g.position.x=a[0];g.position.z=a[1];g.rotation.y=a[2]});
+ s.p.forEach((a,i)=>{const p=players[i];[,p.x,p.y,p.z]=a;p.g.rotation.y=a[4];p.g.visible=!!a[5]});
+}
+const info=t=>$('info').textContent=t;
+const PRE='purzel-arena-x7-';
+$('host').onclick=()=>{
+ const code=Math.random().toString(36).slice(2,6).toUpperCase().padEnd(4,'X'),peer=new Peer(PRE+code);
+ $('host').disabled=$('join').disabled=true;info('Verbinde ...');
+ peer.on('open',()=>info('Raumcode: '+code+'. Warte auf Mitspieler.'));
+ peer.on('error',e=>info('Fehler: '+e.type+'. Seite neu laden.'));
+ peer.on('connection',c=>{if(conn){c.close();return}conn=c;
+  c.on('open',()=>info('Mitspieler ist da. Jetzt „Spiel starten“.'));
+  c.on('data',d=>{remote.x=+d.x||0;remote.y=+d.y||0;if(d.j)remote.j=true});
+  c.on('close',()=>{conn=null;players.forEach(p=>{if(p.id===1)p.human=false});info('Mitspieler getrennt.')})});
+};
+$('join').onclick=()=>{
+ const peer=new Peer();$('host').disabled=$('join').disabled=true;info('Verbinde ...');
+ peer.on('error',e=>info('Fehler: '+e.type+'. Code prüfen und neu laden.'));
+ peer.on('open',()=>{const c=peer.connect(PRE+$('code').value.trim().toUpperCase());
+  c.on('open',()=>{conn=c;isGuest=true;myId=1;$('go').hidden=true;info('Verbunden. Der Gastgeber startet.')});
+  c.on('data',d=>{if(d.s)apply(d.s);else if(d.end)showEnd(d.end.ids,d.end.round,d.end.again)});
+  c.on('close',()=>{info('Verbindung beendet. Seite neu laden.');$('net').hidden=false;$('panel').hidden=false})});
+};
+
+level='balken';build();cam.position.set(0,8,9);cam.lookAt(0,0,-10);
+let prev=performance.now();
+function loop(now){
+ const dt=Math.min(.033,(now-prev)/1000);prev=now;
+ if(isGuest){t+=dt;
+  if(now-sent>33){sent=now;const[x,y]=input();send({x,y,j:wantJump});wantJump=false}
+  }
+ else if(state==='count'){t+=dt;wantJump=false;if(t>=0)state='play'}
+ else if(state==='play'){t+=dt;
+  for(const p of players){if(state!=='play')break;if(!p.out&&!p.done)step(p,dt)}
+  obstacles(dt);
+  if(level!=='kugeln'&&t>90&&state==='play'){
+   players.filter(p=>!p.done).sort((a,b)=>a.z-b.z).slice(0,QUAL[round]-finished.length).forEach(p=>p.q=true);endRound()}
+ }
+ if(state!=='menu'){
+  players.forEach(p=>p.g.position.set(p.x,p.y,p.z));
+  const me=players.find(p=>p.me&&p.g.visible)||players.find(p=>p.g.visible)||players[0];
+  if(level==='kugeln'){const k=cam.aspect<1?1.3:1;cam.position.set(0,14*k,12*k);cam.lookAt(0,0,0)}
+  else{const y=Math.max(me.y,0);cam.position.set(me.x*.6,y+6,me.z+8);cam.lookAt(me.x*.6,y,me.z-5)}
+  if(!isGuest){const n=level==='kugeln'?players.filter(p=>!p.out).length+' im Spiel, '+QUAL[round]+' kommen weiter':finished.length+' von '+QUAL[round]+' Plätzen vergeben';
+   hudText=state==='count'?`${NAMES[level]}: ${Math.ceil(-t)}`:`Runde ${round+1}: ${NAMES[level]}. ${n}.`;
+   if(state!=='over'&&now-sent>33){sent=now;snapshot()}}
+  $('hud').textContent=hudText+' '+points+' Punkte';
+ }
+ R.render(scene,cam);requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script></body></html>
